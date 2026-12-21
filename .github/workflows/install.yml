@@ -1,0 +1,38 @@
+# Checks that the README's Homebrew and Scoop install commands work against the published release.
+name: Install
+
+on:
+  push:
+    branches: [main]
+    paths: ["Formula/**", "bucket/**", ".github/workflows/install.yml"]
+  workflow_dispatch:
+
+jobs:
+  homebrew:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Set up Homebrew
+        uses: Homebrew/actions/setup-homebrew@master
+      - name: Install and test
+        run: |
+          brew tap kr1shhna/json-server-rs https://github.com/kr1shhna/json-server-rs
+          brew install json-server-rs
+          brew test json-server-rs
+          json-server-rs --help
+
+  scoop:
+    runs-on: windows-latest
+    steps:
+      - name: Install and test
+        shell: pwsh
+        run: |
+          iex "& {$(irm get.scoop.sh)} -RunAsAdmin"
+          $env:PATH = "$env:USERPROFILE\scoop\shims;$env:PATH"
+          scoop bucket add json-server-rs https://github.com/kr1shhna/json-server-rs
+          scoop install json-server-rs
+          json-server-rs --help
+          if ($LASTEXITCODE -ne 0) { exit 1 }

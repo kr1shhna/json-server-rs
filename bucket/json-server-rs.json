@@ -1,0 +1,21 @@
+{
+    "version": "0.1.0",
+    "description": "A full fake REST API from a JSON file, in one small fast binary",
+    "homepage": "https://github.com/kr1shhna/json-server-rs",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/kr1shhna/json-server-rs/releases/download/v0.1.0/json-server-rs-v0.1.0-x86_64-pc-windows-msvc.zip",
+            "hash": "b832fb5931be1139017c155e08eeb1c56caa9b319861c496bea69cda443490fe"
+        }
+    },
+    "bin": "json-server-rs.exe",
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/kr1shhna/json-server-rs/releases/download/v$version/json-server-rs-v$version-x86_64-pc-windows-msvc.zip"
+            }
+        }
+    }
+}

@@ -21,10 +21,24 @@ These numbers come from one Windows machine with 12 cores, using `oha` as the lo
 
 ## Install
 
-Download a binary for your platform from the [Releases page](https://github.com/kr1shhna/json-server-rs/releases), or build from source with Rust installed:
+macOS or Linux, with Homebrew:
 
 ```sh
-cargo install --path .
+brew tap kr1shhna/json-server-rs https://github.com/kr1shhna/json-server-rs
+brew install json-server-rs
+```
+
+Windows, with Scoop:
+
+```sh
+scoop bucket add json-server-rs https://github.com/kr1shhna/json-server-rs
+scoop install json-server-rs
+```
+
+Or download a binary for your platform from the [Releases page](https://github.com/kr1shhna/json-server-rs/releases), or build from source with Rust installed:
+
+```sh
+cargo install --git https://github.com/kr1shhna/json-server-rs
 ```
 
 Or run it with Docker, serving `db.json` from the current folder:
