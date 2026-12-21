@@ -25,6 +25,7 @@ macOS or Linux, with Homebrew:
 
 ```sh
 brew tap kr1shhna/json-server-rs https://github.com/kr1shhna/json-server-rs
+brew trust --formula kr1shhna/json-server-rs/json-server-rs
 brew install json-server-rs
 ```
 
