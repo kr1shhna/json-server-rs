@@ -38,6 +38,9 @@ struct Args {
     /// Don't reload the data when the file is edited by hand
     #[arg(long)]
     no_watch: bool,
+    /// JSON file of URL rewrites, like {"/api/*": "/$1", "/blog/:id": "/posts/:id"}
+    #[arg(short, long)]
+    routes: Option<PathBuf>,
 }
 
 /// Equality index for one field: value key (see `eq_key`) -> ascending positions of the items holding it.
@@ -65,16 +68,7 @@ impl Db {
             data.iter()
                 .filter_map(|(k, v)| v.as_array().map(|a| (k.clone(), a)))
         };
-        let index = arrays()
-            .map(|(k, a)| {
-                let ids = a.iter().enumerate();
-                (
-                    k,
-                    ids.filter_map(|(i, it)| idstr(it).map(|id| (id, i)))
-                        .collect(),
-                )
-            })
-            .collect();
+        let index = arrays().map(|(k, a)| (k, id_index(a))).collect();
         let next = arrays()
             .map(|(k, a)| {
                 (
@@ -92,6 +86,22 @@ impl Db {
             file,
         }
     }
+
+    /// After a change that moves or rewrites many items of `c`: rebuild its id index and let the
+    /// lazy indexes rebuild on next use.
+    fn reindex(&mut self, c: &str) {
+        if let Some(a) = self.data.get(c).and_then(Value::as_array) {
+            self.index.insert(c.to_string(), id_index(a));
+        }
+        self.eq.get_mut().unwrap().remove(c);
+        self.texts.get_mut().unwrap().remove(c);
+    }
+}
+
+fn id_index(items: &[Value]) -> HashMap<String, usize> {
+    let ids = items.iter().enumerate();
+    ids.filter_map(|(i, it)| idstr(it).map(|id| (id, i)))
+        .collect()
 }
 
 /// One cached GET response: (version it was built at, body, x-total-count).
@@ -160,6 +170,20 @@ fn field<'a>(it: &'a Value, name: &str) -> Option<&'a Value> {
     } else {
         o.get(name)
     }
+}
+
+/// Like `field`, but `author.name` and `tags.0` reach into nested objects and arrays, as json-server
+/// does. An exact key wins, so a key that itself contains a dot still works.
+fn path_get<'a>(it: &'a Value, name: &str) -> Option<&'a Value> {
+    field(it, name).or_else(|| {
+        if !name.contains('.') {
+            return None;
+        }
+        name.split('.').try_fold(it, |v, seg| match v {
+            Value::Array(a) => a.get(seg.parse::<usize>().ok()?),
+            _ => field(v, seg),
+        })
+    })
 }
 
 /// Case-insensitive substring; `needle` must already be lowercase. No allocation for ASCII text.
@@ -282,18 +306,21 @@ fn split_key(k: &str) -> Option<(&str, Op)> {
 }
 
 /// A `field[_op]=value` query parameter, parsed once per request rather than once per item.
-struct Filter<'q> {
-    field: &'q str,
+struct Filter {
+    /// field name, or a dotted path like `author.name`
+    field: String,
     op: Op,
-    raw: &'q str,
+    raw: String,
     lower: String,
     num: Value,
-    /// the comma-separated alternatives of an `in` filter, each an equality filter
-    parts: Vec<Filter<'q>>,
+    /// the alternatives of an `in` filter, each an equality filter
+    parts: Vec<Filter>,
+    /// `_like` with regex syntax; plain text uses the faster substring match instead
+    re: Option<regex_lite::Regex>,
 }
 
-impl<'q> Filter<'q> {
-    fn new(field: &'q str, op: Op, raw: &'q str) -> Self {
+impl Filter {
+    fn new(field: &str, op: Op, raw: &str) -> Self {
         let parts = if op == Op::In {
             raw.split(',')
                 .map(|p| Filter::new(field, Op::Eq, p.trim()))
@@ -301,27 +328,56 @@ impl<'q> Filter<'q> {
         } else {
             Vec::new()
         };
+        Self::with_parts(field, op, raw, parts)
+    }
+
+    fn with_parts(field: &str, op: Op, raw: &str, parts: Vec<Filter>) -> Self {
         let num = raw.parse::<f64>().map_or_else(|_| json!(raw), |n| json!(n));
+        // shortcut: regex-lite folds case for ASCII only, so `(?i)` misses e.g. Σ/σ; switch to the regex crate if that matters
+        let has_syntax = raw.contains(['.', '*', '+', '?', '^', '$', '[', '(', '|', '{', '\\']);
+        let re = (op == Op::Like && has_syntax)
+            .then(|| {
+                regex_lite::RegexBuilder::new(raw)
+                    .case_insensitive(true)
+                    .build()
+                    .ok()
+            })
+            .flatten(); // invalid regex: fall back to a plain substring match
         Filter {
-            field,
+            field: field.to_string(),
             op,
-            raw,
+            raw: raw.to_string(),
             lower: raw.to_lowercase(),
             num,
             parts,
+            re,
+        }
+    }
+
+    /// A filter from a `_where` JSON value; `in` takes an array or a comma-separated string.
+    fn from_json(field: &str, op: Op, v: &Value) -> Self {
+        match (op, v) {
+            (Op::In, Value::Array(vs)) => {
+                let parts = vs
+                    .iter()
+                    .map(|v| Filter::new(field, Op::Eq, &text(v)))
+                    .collect();
+                Self::with_parts(field, op, "", parts)
+            }
+            _ => Filter::new(field, op, &text(v)),
         }
     }
 
     fn eq(&self, f: &Value, buf: &mut String) -> bool {
         match f {
-            Value::String(s) => s == self.raw,
+            Value::String(s) => *s == self.raw,
             Value::Number(n) => self.num.as_f64().is_some_and(|r| n.as_f64() == Some(r)),
             _ => text_in(f, buf) == self.raw,
         }
     }
 
     fn matches(&self, it: &Value, buf: &mut String) -> bool {
-        let Some(f) = field(it, self.field) else {
+        let Some(f) = path_get(it, &self.field) else {
             return false;
         };
         let string = || f.as_str();
@@ -333,8 +389,10 @@ impl<'q> Filter<'q> {
             Op::Lt => cmp(f, &self.num) == Ordering::Less,
             Op::Lte => cmp(f, &self.num) != Ordering::Greater,
             Op::In => self.parts.iter().any(|p| p.eq(f, buf)),
-            // shortcut: _like is a case-insensitive substring, not a regex like json-server 0.17; upgrade if asked
-            Op::Like => contains_ci(text_in(f, buf), &self.lower),
+            Op::Like => match &self.re {
+                Some(re) => re.is_match(text_in(f, buf)),
+                None => contains_ci(text_in(f, buf), &self.lower),
+            },
             Op::Contains => string().is_some_and(|s| contains_ci(s, &self.lower)),
             Op::StartsWith => string().is_some_and(|s| affix_ci(s, &self.lower, false)),
             Op::EndsWith => string().is_some_and(|s| affix_ci(s, &self.lower, true)),
@@ -363,7 +421,7 @@ fn eq_key(v: &Value) -> String {
 fn build_eq(items: &[Value], name: &str) -> EqIndex {
     let mut idx = EqIndex::new();
     for (i, it) in items.iter().enumerate() {
-        if let Some(v) = field(it, name) {
+        if let Some(v) = path_get(it, name) {
             idx.entry(eq_key(v)).or_default().push(i);
         }
     }
@@ -402,7 +460,7 @@ fn eq_lookup<'i>(idx: &'i EqIndex, f: &Filter) -> Cow<'i, [usize]> {
 /// Writers: add the item at position `i` to every equality index of collection `c`.
 fn eq_add(eq: &mut EqIndexes, c: &str, i: usize, item: &Value) {
     for (name, idx) in eq.get_mut(c).into_iter().flatten() {
-        if let Some(v) = field(item, name) {
+        if let Some(v) = path_get(item, name) {
             let list = idx.entry(eq_key(v)).or_default();
             list.insert(list.partition_point(|&p| p < i), i);
         }
@@ -412,7 +470,7 @@ fn eq_add(eq: &mut EqIndexes, c: &str, i: usize, item: &Value) {
 /// Writers: drop the item at position `i` from every equality index of collection `c`.
 fn eq_remove(eq: &mut EqIndexes, c: &str, i: usize, item: &Value) {
     for (name, idx) in eq.get_mut(c).into_iter().flatten() {
-        if let Some(v) = field(item, name) {
+        if let Some(v) = path_get(item, name) {
             let key = eq_key(v);
             if let Some(list) = idx.get_mut(&key) {
                 if let Ok(p) = list.binary_search(&i) {
@@ -509,9 +567,74 @@ enum Paging {
     },
 }
 
+/// A `_where` condition: every filter in `all`, and in each `or` group at least one branch.
+#[derive(Default)]
+struct Where {
+    all: Vec<Filter>,
+    any: Vec<Vec<Where>>,
+}
+
+impl Where {
+    /// `{"views": {"gte": 100}, "author": {"name": {"eq": "a"}}, "or": [{...}, {...}]}`, as in json-server 1.0.
+    /// A plain value means equality (json-server 1.0 never matches it). Returns false for a malformed `or`.
+    fn parse(v: &Map<String, Value>, prefix: &str, out: &mut Where) -> bool {
+        for (k, val) in v {
+            if k == "or" && prefix.is_empty() {
+                let Some(alts) = val.as_array() else {
+                    return false;
+                };
+                let mut group = Vec::new();
+                for alt in alts {
+                    let mut w = Where::default();
+                    if !alt.as_object().is_some_and(|o| Where::parse(o, "", &mut w)) {
+                        return false;
+                    }
+                    group.push(w);
+                }
+                out.any.push(group);
+                continue;
+            }
+            let path = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            match val {
+                Value::Object(o) if o.keys().any(|op| op_named(op).is_some()) => {
+                    // unknown operator keys are ignored, as in json-server
+                    let ops = o
+                        .iter()
+                        .filter_map(|(op, v)| op_named(op).map(|op| (op, v)));
+                    out.all
+                        .extend(ops.map(|(op, v)| Filter::from_json(&path, op, v)));
+                }
+                Value::Object(o) => {
+                    if !Where::parse(o, &path, out) {
+                        return false;
+                    }
+                }
+                _ => out.all.push(Filter::from_json(&path, Op::Eq, val)),
+            }
+        }
+        true
+    }
+
+    fn matches(&self, it: &Value, buf: &mut String) -> bool {
+        self.all.iter().all(|f| f.matches(it, buf))
+            && self
+                .any
+                .iter()
+                .all(|alts| alts.iter().any(|w| w.matches(it, buf)))
+    }
+}
+
 /// A list query, parsed once per request.
 struct Parsed<'q> {
-    filters: Vec<Filter<'q>>,
+    filters: Vec<Filter>,
+    /// `or` groups from `_where`
+    any: Vec<Vec<Where>>,
+    /// `_where` was not a valid JSON object
+    bad: bool,
     search: Option<String>,
     /// (field, descending)
     sort: Vec<(&'q str, bool)>,
@@ -520,11 +643,23 @@ struct Parsed<'q> {
 
 impl<'q> Parsed<'q> {
     fn new(q: &'q HashMap<String, String>) -> Self {
-        let filters = q
+        let mut filters: Vec<Filter> = q
             .iter()
             .filter(|(k, _)| !k.starts_with('_') && *k != "q")
             .filter_map(|(k, v)| split_key(k).map(|(field, op)| Filter::new(field, op, v)))
             .collect();
+        // `_where` adds to the other filters (json-server 1.0 uses it instead of them)
+        let (mut any, mut bad) = (Vec::new(), false);
+        if let Some(w) = q.get("_where") {
+            let mut parsed = Where::default();
+            match serde_json::from_str::<Value>(w) {
+                Ok(Value::Object(o)) if Where::parse(&o, "", &mut parsed) => {
+                    filters.extend(parsed.all);
+                    any = parsed.any;
+                }
+                _ => bad = true,
+            }
+        }
         let get = |k: &str| q.get(k).and_then(|v| v.trim().parse::<usize>().ok());
         let positive = |k: &str| get(k).filter(|n| *n > 0);
         let paging = if q.contains_key("_per_page") {
@@ -569,6 +704,8 @@ impl<'q> Parsed<'q> {
         });
         Parsed {
             filters,
+            any,
+            bad,
             search: q.get("q").map(|s| s.to_lowercase()),
             sort,
             paging,
@@ -638,6 +775,7 @@ impl<'q> Parsed<'q> {
             _ => None,
         };
         if rest.is_empty()
+            && self.any.is_empty()
             && self.sort.is_empty()
             && let Some(cands) = single
         {
@@ -667,6 +805,7 @@ impl<'q> Parsed<'q> {
             };
             self.search.as_deref().is_none_or(|s| found(s, &mut buf))
                 && rest.iter().all(|f| f.matches(it, &mut buf))
+                && (self.any.iter()).all(|alts| alts.iter().any(|w| w.matches(it, &mut buf)))
         };
         let mut out: Vec<&Value> = match (&best, &hits) {
             (Some((_, pos)), _) => pos
@@ -690,7 +829,7 @@ impl<'q> Parsed<'q> {
             // stable, field by field; items missing a sort field go last in either direction
             out.sort_by(|a, b| {
                 for &(name, desc) in &self.sort {
-                    let o = match (field(a, name), field(b, name)) {
+                    let o = match (path_get(a, name), path_get(b, name)) {
                         (None, None) => Ordering::Equal,
                         (None, Some(_)) => Ordering::Greater,
                         (Some(_), None) => Ordering::Less,
@@ -901,9 +1040,58 @@ async fn root(State(s): State<Shared>, uri: Uri, headers: HeaderMap) -> Res<Resp
     if let Some(page) = serve_static(&s.static_dirs, &uri, &headers).await {
         return Ok(page);
     }
+    // browsers get a page of links, as in json-server; curl and fetch still get the data
+    let browser = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|a| a.to_str().ok())
+        .is_some_and(|a| a.contains("text/html"));
+    if browser {
+        let page = home_page(&s.db.read().unwrap().data);
+        return Ok(axum::response::Html(page).into_response());
+    }
     cached(&s, &uri, |db| {
         Ok((serde_json::to_vec(&db.data).unwrap(), None))
     })
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn home_page(data: &Map<String, Value>) -> String {
+    let rows: String = data
+        .iter()
+        .map(|(name, v)| {
+            let what = match v {
+                Value::Array(a) => format!("{} items", a.len()),
+                Value::Object(_) => "object".to_string(),
+                _ => "value".to_string(),
+            };
+            // percent-encode the link the same way a browser would need it
+            let href: String = name
+                .bytes()
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        (b as char).to_string()
+                    }
+                    _ => format!("%{b:02X}"),
+                })
+                .collect();
+            format!(
+                "<li><a href=\"/{href}\">/{}</a> <span>{what}</span></li>",
+                html_escape(name)
+            )
+        })
+        .collect();
+    format!(
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
+<title>json-server-rs</title><style>body{{font:16px/1.5 system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;color:#222}}\
+a{{color:#0550ae}}span{{color:#666;margin-left:.5rem}}li{{margin:.25rem 0}}@media(prefers-color-scheme:dark){{body{{background:#111;color:#ddd}}a{{color:#6cb6ff}}span{{color:#999}}}}</style>\
+<h1>json-server-rs</h1><p>Resources:</p><ul>{rows}</ul><p>The whole database as JSON: <a href=\"/db\">/db</a></p></html>"
+    )
 }
 
 /// Builds the collection's search text the first time it is searched.
@@ -1009,11 +1197,14 @@ fn list_json(
         .cloned()
         .collect();
     let mut p = Parsed::new(&q);
+    if p.bad {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     if let Some((fk, id)) = parent {
         p.filters.push(Filter::new(fk, Op::Eq, id));
     }
     for f in p.filters.iter().filter(|f| f.indexable()) {
-        ensure_eq_index(db, c, f.field, items);
+        ensure_eq_index(db, c, &f.field, items);
     }
     if p.search.is_some() {
         ensure_texts(db, c, items);
@@ -1023,7 +1214,7 @@ fn list_json(
         let fields = eq.get(c);
         p.run(
             items,
-            |f| fields?.get(f.field).map(|idx| eq_lookup(idx, f)),
+            |f| fields?.get(&f.field).map(|idx| eq_lookup(idx, f)),
             texts.get(c),
         )
     }; // index locks released here: attaching relations may need to build an index
@@ -1064,7 +1255,12 @@ async fn list(
     headers: HeaderMap,
     Path(c): Path<String>,
 ) -> Res<Response> {
-    let res = cached(&s, &uri, |db| list_json(db, &c, &pairs(&uri), None));
+    let res = cached(&s, &uri, |db| {
+        if c == "db" && !db.data.contains_key("db") {
+            return Ok((serde_json::to_vec(&db.data).unwrap(), None)); // json-server 0.17's GET /db
+        }
+        list_json(db, &c, &pairs(&uri), None)
+    });
     or_static(&s, &c, &uri, &headers, res).await
 }
 
@@ -1228,10 +1424,18 @@ async fn patch(
     update(s, c, id, b, false)
 }
 
+/// `DELETE /posts/1`: other collections' `postId: 1` become `null`, as in json-server 1.0;
+/// `?_dependent=comments` (repeatable, or comma-separated) deletes those comments instead.
 async fn remove(
     State(s): State<Shared>,
+    uri: Uri,
     Path((c, id)): Path<(String, String)>,
 ) -> Res<Json<Value>> {
+    let pairs = pairs(&uri);
+    let dependents: Vec<&str> = (pairs.iter())
+        .filter(|(k, _)| k == "_dependent")
+        .flat_map(|(_, v)| v.split(',').map(str::trim))
+        .collect();
     let mut guard = s.db.write().unwrap();
     let db = &mut *guard;
     let i = pos(db, &c, &id)?;
@@ -1253,8 +1457,34 @@ async fn remove(
     if let Some(t) = db.texts.get_mut().unwrap().get_mut(&c) {
         t.replace(i, None);
     }
+    // unlink or delete what pointed at the removed item; touched collections are reindexed
+    let fk = format!("{}Id", singular(&c));
+    let link = Filter::new(&fk, Op::Eq, &text(&item["id"]));
+    let mut touched = Vec::new();
+    for (name, v) in db.data.iter_mut() {
+        let Some(items) = v.as_array_mut().filter(|_| *name != c) else {
+            continue;
+        };
+        let mut buf = String::new();
+        let before = items.len();
+        let mut unlinked = false;
+        if dependents.contains(&name.as_str()) {
+            items.retain(|it| !link.matches(it, &mut buf));
+        } else {
+            for it in items.iter_mut().filter(|it| link.matches(it, &mut buf)) {
+                it[&fk] = Value::Null;
+                unlinked = true;
+            }
+        }
+        if unlinked || items.len() != before {
+            touched.push(name.clone());
+        }
+    }
+    for name in touched {
+        db.reindex(&name);
+    }
     s.saved();
-    Ok(Json(json!({})))
+    Ok(Json(item))
 }
 
 fn load(data: Map<String, Value>, file: PathBuf, static_dirs: Vec<PathBuf>) -> Shared {
@@ -1281,6 +1511,101 @@ fn app(state: Shared) -> Router {
         .fallback(fallback)
         .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(state)
+}
+
+/// Matches a `--routes` pattern like `/blog/:id` or `/api/*` against a path. Returns the named
+/// captures and the `*` captures (`$1`, `$2`, ...). A trailing `*` takes the rest of the path.
+fn match_route<'p>(pat: &'p str, path: &str) -> Option<(HashMap<&'p str, String>, Vec<String>)> {
+    let ps: Vec<&str> = pat.trim_start_matches('/').split('/').collect();
+    let xs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let (mut named, mut stars) = (HashMap::new(), Vec::new());
+    for (i, seg) in ps.iter().enumerate() {
+        if *seg == "*" && i == ps.len() - 1 {
+            stars.push(xs.get(i..).unwrap_or_default().join("/"));
+            return Some((named, stars));
+        }
+        let x = *xs.get(i)?;
+        match (*seg, seg.strip_prefix(':')) {
+            ("*", _) => stars.push(x.to_string()),
+            (_, Some(name)) if !x.is_empty() => drop(named.insert(name, x.to_string())),
+            (lit, None) if lit == x => {}
+            _ => return None,
+        }
+    }
+    (ps.len() == xs.len()).then_some((named, stars))
+}
+
+/// The rewritten path and query for the first matching rule, keeping the request's own query.
+// shortcut: patterns can't match on the query string (0.17's "/articles\\?id=:id"); add if asked
+fn rewrite(rules: &[(String, String)], path: &str, query: Option<&str>) -> Option<String> {
+    let (pat, target) = rules.iter().find(|(p, _)| match_route(p, path).is_some())?;
+    let (named, stars) = match_route(pat, path)?;
+    let mut out = String::new();
+    let mut rest = target.as_str();
+    while let Some(at) = rest.find([':', '$']) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        let len = tail
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .unwrap_or(tail.len());
+        let (token, after) = tail.split_at(len);
+        let value = if rest.as_bytes()[at] == b':' {
+            named.get(token).cloned()
+        } else {
+            token
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| stars.get(n.checked_sub(1)?).cloned())
+        };
+        match value {
+            Some(v) => out.push_str(&v),
+            None => out.push_str(&rest[at..at + 1 + len]), // not a capture: keep it as written
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    if let Some(q) = query.filter(|q| !q.is_empty()) {
+        out.push(if out.contains('?') { '&' } else { '?' });
+        out.push_str(q);
+    }
+    Some(out)
+}
+
+/// Applies the `--routes` rewrites before routing (axum routes before any `Router::layer` runs).
+fn with_routes(
+    router: Router,
+    rules: Vec<(String, String)>,
+) -> tower::util::MapRequest<Router, impl FnMut(Request) -> Request + Clone> {
+    let rules = Arc::new(rules);
+    tower::util::MapRequest::new(router, move |mut req: Request| {
+        let uri = req.uri();
+        if let Some(to) = rewrite(&rules, uri.path(), uri.query())
+            && let Ok(to) = to.parse::<Uri>()
+        {
+            *req.uri_mut() = to;
+        }
+        req
+    })
+}
+
+fn load_routes(file: &FsPath) -> Vec<(String, String)> {
+    let text = std::fs::read_to_string(file)
+        .unwrap_or_else(|e| fail(format!("cannot read {}: {e}", file.display())));
+    let Ok(Value::Object(m)) = serde_json::from_str(&text) else {
+        fail(format!(
+            "{} must be a JSON object of \"pattern\": \"target\" strings",
+            file.display()
+        ))
+    };
+    m.into_iter()
+        .map(|(k, v)| match v {
+            Value::String(t) => (k, t),
+            _ => fail(format!(
+                "route {k} in {} must map to a string",
+                file.display()
+            )),
+        })
+        .collect()
 }
 
 fn fail(msg: String) -> ! {
@@ -1312,6 +1637,7 @@ async fn main() {
         }
         static_dirs.push(dir);
     }
+    let rules = args.routes.as_deref().map(load_routes).unwrap_or_default();
     let state = load(data, args.file.clone(), static_dirs.clone());
 
     let writer = state.clone();
@@ -1350,12 +1676,27 @@ async fn main() {
     if !args.no_watch {
         println!("  watching {} for changes", args.file.display());
     }
-    axum::serve(listener, app(state.clone()))
-        .with_graceful_shutdown(async {
-            tokio::signal::ctrl_c().await.ok();
-        })
-        .await
-        .unwrap();
+    for (from, to) in &rules {
+        println!("  route {from} -> {to}");
+    }
+    let shutdown = async {
+        tokio::signal::ctrl_c().await.ok();
+    };
+    let router = app(state.clone());
+    // the rewrite wrapper costs ~30% on trivial requests (measured), so only add it when asked for
+    if rules.is_empty() {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown)
+            .await
+            .unwrap();
+    } else {
+        let service = with_routes(router, rules);
+        let service = axum::ServiceExt::<Request>::into_make_service(service);
+        axum::serve(listener, service)
+            .with_graceful_shutdown(shutdown)
+            .await
+            .unwrap();
+    }
     flush(&state); // don't lose writes still pending in the debounce window
 }
 
@@ -1572,7 +1913,7 @@ mod tests {
             let scan = p.run(&items, |_| None, None);
             let indexed = p.run(
                 &items,
-                |f| idx.get(f.field).map(|i| eq_lookup(i, f)),
+                |f| idx.get(f.field.as_str()).map(|i| eq_lookup(i, f)),
                 Some(&texts),
             );
             assert_eq!(scan, indexed, "{case:?}");
@@ -1947,5 +2288,224 @@ mod tests {
         assert_eq!(raw(&app, "/missing.txt").await.0, StatusCode::NOT_FOUND);
         assert_eq!(raw(&app, "/../Cargo.toml").await.0, StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ids_of(items: &[Value], q: &[(&str, &str)]) -> Vec<u64> {
+        let q = params(q);
+        query(items, &q)
+            .0
+            .iter()
+            .map(|i| i["id"].as_u64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn nested_paths_and_regex_like() {
+        let items = vec![
+            json!({"id": 1, "author": {"name": "Ann", "age": 30}, "tags": ["a", "b"], "title": "Hello"}),
+            json!({"id": 2, "author": {"name": "Bob", "age": 20}, "tags": ["b"], "title": "world"}),
+            json!({"id": 3, "a.b": "lit", "title": "(x)"}),
+        ];
+        assert_eq!(ids_of(&items, &[("author.name", "Ann")]), [1]);
+        assert_eq!(ids_of(&items, &[("author.age:gt", "25")]), [1]);
+        assert_eq!(ids_of(&items, &[("tags.0", "b")]), [2]);
+        assert_eq!(ids_of(&items, &[("a.b", "lit")]), [3]); // an exact key with a dot still works
+        assert_eq!(ids_of(&items, &[("_sort", "author.age")]), [2, 1, 3]);
+        assert_eq!(ids_of(&items, &[("_sort", "-author.name")]), [2, 1, 3]);
+        assert_eq!(ids_of(&items, &[("title_like", "^hel")]), [1]);
+        assert_eq!(ids_of(&items, &[("title_like", "D$")]), [2]);
+        assert_eq!(ids_of(&items, &[("title_like", "h|w")]), [1, 2]);
+        assert_eq!(ids_of(&items, &[("title_like", "o")]), [1, 2]);
+        assert_eq!(ids_of(&items, &[("title_like", "(x")]), [3]); // invalid regex: plain substring
+        // a nested-path equality index answers exactly like a scan
+        let idx = build_eq(&items, "author.name");
+        let q = params(&[("author.name", "Bob")]);
+        let p = Parsed::new(&q);
+        let indexed = p.run(&items, |f| Some(eq_lookup(&idx, f)), None);
+        assert_eq!(indexed, p.run(&items, |_| None, None));
+    }
+
+    #[test]
+    fn where_filters() {
+        let items = vec![
+            json!({"id": 1, "views": 10, "tag": "a", "author": {"name": "Ann"}}),
+            json!({"id": 2, "views": 20, "tag": "b", "author": {"name": "Bob"}}),
+            json!({"id": 3, "views": 30, "tag": "c"}),
+        ];
+        let w = |json: &str| ids_of(&items, &[("_where", json)]);
+        assert_eq!(
+            w(r#"{"or": [{"views": {"lt": 15}}, {"tag": {"eq": "c"}}]}"#),
+            [1, 3]
+        );
+        assert_eq!(w(r#"{"views": {"gte": 15, "lte": 25}}"#), [2]);
+        assert_eq!(w(r#"{"author": {"name": {"startsWith": "b"}}}"#), [2]);
+        assert_eq!(w(r#"{"tag": {"in": ["a", "c"]}}"#), [1, 3]);
+        assert_eq!(w(r#"{"tag": {"in": "a,b"}}"#), [1, 2]);
+        assert_eq!(w(r#"{"tag": "b"}"#), [2]); // a plain value means equality
+        assert_eq!(w(r#"{"views": {"gt": 15, "bogus": 1}}"#), [2, 3]); // unknown operators are ignored
+        assert_eq!(w(r#"{"views": {"bogus": 1}}"#), Vec::<u64>::new()); // no operator: the nested field views.bogus
+        // `_where` adds to the other filters
+        let both = ids_of(
+            &items,
+            &[
+                ("views:gt", "15"),
+                (
+                    "_where",
+                    r#"{"or": [{"tag": {"eq": "a"}}, {"tag": {"eq": "c"}}]}"#,
+                ),
+            ],
+        );
+        assert_eq!(both, [3]);
+        for bad in ["not json", "[1]", r#"{"or": 5}"#, r#"{"or": [1]}"#] {
+            let q = params(&[("_where", bad)]);
+            assert!(Parsed::new(&q).bad, "{bad}");
+        }
+    }
+
+    fn enc(s: &str) -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn where_over_http() {
+        let app = test_app(json!({"posts": [{"id": 1, "t": "a"}, {"id": 2, "t": "b"}]}));
+        let uri = format!("/posts?_where={}", enc(r#"{"t": {"eq": "b"}}"#));
+        assert_eq!(
+            call(&app, "GET", &uri, None).await.1,
+            json!([{"id": 2, "t": "b"}])
+        );
+        let bad = format!("/posts?_where={}", enc("{oops"));
+        assert_eq!(
+            call(&app, "GET", &bad, None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_unlinks_and_cascades() {
+        let app = test_app(json!({
+            "posts": [{"id": 1}, {"id": 2}],
+            "comments": [{"id": 1, "postId": 1}, {"id": 2, "postId": 1}, {"id": 3, "postId": 2}],
+            "likes": [{"id": 1, "postId": "1"}]
+        }));
+        let count = |uri: &'static str| {
+            let app = app.clone();
+            async move { call(&app, "GET", uri, None).await.2 }
+        };
+        assert_eq!(count("/comments?postId=1").await.as_deref(), Some("2")); // builds an index
+
+        let (status, gone, _) = call(&app, "DELETE", "/posts/1", None).await;
+        assert_eq!((status, gone), (StatusCode::OK, json!({"id": 1})));
+        assert_eq!(count("/comments?postId=1").await.as_deref(), Some("0"));
+        assert_eq!(
+            call(&app, "GET", "/comments/2", None).await.1,
+            json!({"id": 2, "postId": null})
+        );
+        assert_eq!(
+            call(&app, "GET", "/likes/1", None).await.1["postId"],
+            Value::Null
+        ); // "1" matched 1
+
+        call(&app, "DELETE", "/posts/2?_dependent=comments,likes", None).await;
+        assert_eq!(
+            call(&app, "GET", "/comments/3", None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(count("/comments").await.as_deref(), Some("2")); // unlinked earlier, so kept
+        assert_eq!(
+            call(&app, "GET", "/comments/2", None).await.0,
+            StatusCode::OK
+        ); // id index rebuilt
+        assert_eq!(count("/comments?postId=null").await.as_deref(), Some("2"));
+    }
+
+    #[tokio::test]
+    async fn home_page_and_db() {
+        let app = test_app(json!({"posts": [{"id": 1}], "<x>": {}}));
+        let req = Request::builder()
+            .uri("/")
+            .header("accept", "text/html,application/xhtml+xml")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8_lossy(&bytes);
+        assert!(
+            html.contains("href=\"/posts\"") && html.contains("1 items"),
+            "{html}"
+        );
+        assert!(
+            html.contains("&lt;x&gt;")
+                && html.contains("href=\"/%3Cx%3E\"")
+                && !html.contains("<x>")
+        );
+        let whole = json!({"posts": [{"id": 1}], "<x>": {}});
+        assert_eq!(call(&app, "GET", "/", None).await.1, whole);
+        assert_eq!(call(&app, "GET", "/db", None).await.1, whole);
+        // a collection named db wins over the /db shortcut
+        let app = test_app(json!({"db": [{"id": 1}]}));
+        assert_eq!(call(&app, "GET", "/db", None).await.1, json!([{"id": 1}]));
+    }
+
+    #[tokio::test]
+    async fn route_rewrites() {
+        let rules: Vec<(String, String)> = [
+            ("/api/*", "/$1"),
+            ("/blog/:id", "/posts/:id"),
+            ("/:resource/:id/show", "/:resource/:id"),
+            ("/by/:cat", "/posts?tag=:cat"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        assert_eq!(
+            rewrite(&rules, "/api/posts/1", None).as_deref(),
+            Some("/posts/1")
+        );
+        assert_eq!(
+            rewrite(&rules, "/api/posts", Some("a=1")).as_deref(),
+            Some("/posts?a=1")
+        );
+        assert_eq!(
+            rewrite(&rules, "/blog/5", None).as_deref(),
+            Some("/posts/5")
+        );
+        assert_eq!(
+            rewrite(&rules, "/posts/3/show", None).as_deref(),
+            Some("/posts/3")
+        );
+        assert_eq!(
+            rewrite(&rules, "/by/news", Some("x=1")).as_deref(),
+            Some("/posts?tag=news&x=1")
+        );
+        assert_eq!(rewrite(&rules, "/posts/3", None), None);
+        assert_eq!(rewrite(&rules, "/blog/", None), None); // :id needs a value
+
+        let data = json!({"posts": [{"id": 1, "tag": "news"}, {"id": 2, "tag": "x"}]});
+        let svc = with_routes(test_app(data), rules);
+        for (uri, want) in [
+            ("/api/posts/1", json!({"id": 1, "tag": "news"})),
+            ("/by/x", json!([{"id": 2, "tag": "x"}])),
+        ] {
+            let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let res = svc.clone().oneshot(req).await.unwrap();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                want,
+                "{uri}"
+            );
+        }
     }
 }

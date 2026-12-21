@@ -6,7 +6,7 @@ A full fake REST API from a JSON file, in one small, fast binary. It does what [
 json-server-rs db.json
 ```
 
-- **One 1.6 MB binary.** No runtime and no dependencies to install.
+- **One 1.7 MB binary.** No runtime and no dependencies to install.
 - **Fast.** Against Node json-server on a 10,000-item collection, it was 49x to 670x faster on reads, and 4,500x on writes under mixed load ([details](BENCHMARK.md)).
 - **Small.** It used about 17 MB of memory with 10,000 items. Node json-server used 73 MB with 100.
 
@@ -73,6 +73,7 @@ json-server-rs db.json --port 4000       # or PORT=4000
 json-server-rs db.json --host 0.0.0.0    # reachable from other machines; or HOST=0.0.0.0
 json-server-rs db.json -s ./dist         # also serve static files from ./dist
 json-server-rs db.json --no-watch        # don't reload when the file is edited by hand
+json-server-rs db.json -r routes.json    # rewrite URLs, see Custom routes below
 ```
 
 Then call it:
@@ -89,13 +90,14 @@ Every array at the top level of the file becomes a collection, and every object 
 
 | Route | What it does |
 |---|---|
-| `GET /` | `index.html` from a static folder if there is one, else the whole database |
+| `GET /` | `index.html` from a static folder if there is one; else a page of links in a browser, and the whole database as JSON for curl or fetch |
+| `GET /db` | the whole database as JSON |
 | `GET /posts` | list a collection; see the query parameters below |
 | `GET /posts/1` | one item, by id |
 | `POST /posts` | add an item; returns `201`, or `409` if the id is already taken |
 | `PUT /posts/1` | replace an item |
 | `PATCH /posts/1` | merge fields into an item |
-| `DELETE /posts/1` | remove an item |
+| `DELETE /posts/1` | remove an item and return it. Other items' `postId: 1` become `null`; `?_dependent=comments` deletes those comments instead |
 | `GET /posts/1/comments` | the comments whose `postId` is 1; takes the same query parameters as a list |
 | `POST /posts/1/comments` | add a comment with `postId` set to 1 |
 | `GET /profile` | a singleton object |
@@ -112,7 +114,8 @@ Both json-server 1.0 (`views:gte=100`) and 0.17 (`views_gte=100`) spellings work
 | `:eq`, `:ne` | `?tag:ne=news` | equal, not equal |
 | `:in` | `?tag:in=news,blog` | equal to any of the comma-separated values |
 | `:contains`, `:startsWith`, `:endsWith` | `?title:startsWith=hel` | case-insensitive; only matches string values |
-| `_like` | `?title_like=hel` | case-insensitive substring of any value's text |
+| `_like` | `?title_like=^hel` | case-insensitive regular expression on any value's text |
+| `_where` | `?_where={"or":[{"views":{"gte":100}},{"tag":{"eq":"news"}}]}` | a JSON filter, as in json-server 1.0: `{field: {op: value}}`, nested objects for nested fields, and `or` lists. Adds to the other filters. Invalid JSON returns `400`. |
 | `q` | `?q=hello` | case-insensitive search across all of an item's values |
 | `_sort` | `?_sort=tag,-views` | sort by one or more fields; `-` means descending. 0.17's `_order=desc` also works. Items missing the field go last. |
 | `_page`, `_per_page` | `?_page=2&_per_page=10` | 1.0 pagination: returns `{first, prev, next, last, pages, items, data}` |
@@ -120,6 +123,8 @@ Both json-server 1.0 (`views:gte=100`) and 0.17 (`views_gte=100`) spellings work
 | `_start`, `_end` | `?_start=20&_end=30` | 0.17 slice; `_limit` can replace `_end` |
 | `_embed` | `?_embed=comments`, `?_embed=post` | attach children (`comments` whose `postId` is the post's id) or a parent (the `post` whose id is the item's `postId`). Repeat it or use commas for more. |
 | `_expand` | `?_expand=post` | 0.17 name for attaching a parent |
+
+Fields can be nested paths: `?author.name=Ann`, `?tags.0=news`, `?_sort=author.age`.
 
 Parameters combine with AND. A filter on a field an item does not have never matches, `:ne` included, as in json-server 1.0. List responses include an `X-Total-Count` header with the number of matches before pagination. `_embed` also works on single items, like `/posts/1?_embed=comments`.
 
@@ -133,6 +138,7 @@ Relations use English plurals: `posts` ↔ `postId`, `categories` ↔ `categoryI
 - **CORS.** Every origin is allowed, so browser apps can call the server.
 - **Local by default.** The server listens on `127.0.0.1` unless you pass `--host`. It has no authentication, so only expose it on networks you trust.
 - **Watching.** Edits you make to the file by hand are picked up within about half a second. If the edited file is not valid JSON, the server logs the error and keeps serving the data it has.
+- **Custom routes.** `-r routes.json` rewrites URLs before they reach the API, in json-server 0.17's format: `{"/api/*": "/$1", "/blog/:id": "/posts/:id", "/by/:tag": "/posts?tag=:tag"}`. The first matching pattern wins, and the request's own query string is kept. Patterns cannot match on the query string.
 - **Static files.** `./public` is served if it exists, plus every `-s` folder, in that order. API names win: a file called `posts` is hidden by the `posts` collection.
 
 ## Differences from json-server
@@ -140,11 +146,10 @@ Relations use English plurals: `posts` ↔ `postId`, `categories` ↔ `categoryI
 These parts are different or missing:
 
 - New items get the next number as their id. json-server 1.0 uses random strings.
-- `DELETE` does not remove or unlink related items (1.0's `_dependent`).
-- `_where` (1.0's JSON filter with `or`) is not supported.
-- `_like` is a substring match, not a regular expression.
-- `GET /` returns JSON rather than an HTML page when there is no `index.html`.
-- There are no custom routes or middleware.
+- `_dependent` deletes only the items that pointed at the deleted one. json-server 1.0 also deletes items whose foreign key was already `null`.
+- In `_where`, a plain value like `{"tag": "news"}` means equality. json-server 1.0 never matches it.
+- `_like` case-insensitivity covers ASCII letters only when the pattern uses regex syntax.
+- Middleware (`--middlewares` JavaScript files) can't run, since there is no JavaScript engine.
 
 ## How it is fast
 

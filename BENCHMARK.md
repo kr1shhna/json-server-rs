@@ -18,7 +18,7 @@ Measured on an earlier build; reads were already near the ceiling.
 | Latency p50 / p99 | 0.6 / 1.3 ms | 13.5 / 21.7 ms | ~20x lower |
 | Startup to first 200 | ~46 ms | ~183 ms | ~4x faster |
 | Server memory, idle | ~8 MB | ~73 MB | ~9x smaller |
-| Install size | 1.6 MB single binary | 5.2 MB `node_modules` (25 packages) plus a Node runtime | no runtime needed |
+| Install size | 1.7 MB single binary | 5.2 MB `node_modules` (25 packages) plus a Node runtime | no runtime needed |
 
 ## Large collection (10,000 items)
 
@@ -62,6 +62,10 @@ Also tried and rejected: making concurrent cache misses wait for one rebuild (cu
 ## Adding relations, watch, static files and 1.0 syntax
 
 These features cost no measurable speed. Run back to back on the same machine, the build before them and the build after scored within noise of each other (each test ranged from 4% slower to 21% faster with the new build; `/nope` and uncached `q=` were the slower ones). That machine was slower that day than for the tables above, so only the comparison counts, not the absolute numbers. Two things keep the cost off the hot path: the static-file fallback is checked only after an API 404, and the query string is parsed only when a response is not already cached. The binary grew from 1.3 MB to 1.6 MB, mostly from static file serving.
+
+## Adding _where, regex _like, nested fields, delete cascade and custom routes
+
+Measured against the v0.1.0 release, back to back: every test was within 6% (new build 6% slower to 2% faster), which is inside run-to-run noise on this machine. One thing did cost speed: wrapping the server for `--routes` URL rewriting made trivial requests about 30% slower (`/nope` 137k to 93k req/s), so the wrapper is added only when `--routes` is given. `DELETE` now scans every other collection for foreign keys, as json-server does; it was not benchmarked. The binary grew from 1.6 MB to 1.7 MB (regex-lite).
 
 ## Not measured
 
