@@ -1,0 +1,28 @@
+[package]
+name = "json-server-rs"
+version = "0.1.0"
+edition = "2024"
+description = "A full fake REST API from a JSON file, in one small fast binary. A Rust take on json-server."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/kr1shhna/json-server-rs"
+keywords = ["json-server", "mock", "rest", "api", "fake"]
+categories = ["command-line-utilities", "development-tools", "web-programming::http-server"]
+exclude = ["db.json", "rust-rewrite-ideas.md", "HANDOFF.md"]
+
+[dependencies]
+axum = "0.8.9"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+memchr = "2.8.4"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
+tower-http = { version = "0.7.1", features = ["cors", "fs"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }

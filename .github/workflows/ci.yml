@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t json-server-rs .
+      - name: Smoke test
+        run: |
+          mkdir data
+          echo '{"posts":[{"id":1,"title":"hello"}]}' > data/db.json
+          chmod -R a+rwX data # the image runs as a non-root user and saves back to the file
+          docker run -d --name api -p 3000:3000 -v "$PWD/data:/data" json-server-rs
+          for i in $(seq 1 30); do curl -sf localhost:3000/posts/1 && break; sleep 1; done
+          curl -sf localhost:3000/posts/1 | grep -q hello
+          curl -sf -X POST localhost:3000/posts -H 'content-type: application/json' -d '{"title":"new"}'
+          sleep 1
+          grep -q '"new"' data/db.json # the write reached the mounted file
+          docker logs api
