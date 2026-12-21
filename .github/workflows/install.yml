@@ -23,7 +23,7 @@ jobs:
           brew trust --formula kr1shhna/json-server-rs/json-server-rs
           brew install json-server-rs
           brew test json-server-rs
-          json-server-rs --help
+          json-server-rs --help | grep -- --routes # new in 0.2.0: proves the new version installed
 
   scoop:
     runs-on: windows-latest
@@ -35,5 +35,6 @@ jobs:
           $env:PATH = "$env:USERPROFILE\scoop\shims;$env:PATH"
           scoop bucket add json-server-rs https://github.com/kr1shhna/json-server-rs
           scoop install json-server-rs
-          json-server-rs --help
+          $help = json-server-rs --help | Out-String
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($help -notmatch '--routes') { Write-Error "installed binary is not 0.2.0 or later"; exit 1 } # new in 0.2.0
