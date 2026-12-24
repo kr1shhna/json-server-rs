@@ -8,7 +8,7 @@ readme = "README.md"
 repository = "https://github.com/kr1shhna/json-server-rs"
 keywords = ["json-server", "mock", "rest", "api", "fake"]
 categories = ["command-line-utilities", "development-tools", "web-programming::http-server"]
-exclude = ["db.json", "rust-rewrite-ideas.md", "HANDOFF.md"]
+exclude = ["db.json", "docs/", "rust-rewrite-ideas.md", "HANDOFF.md"]
 
 [dependencies]
 axum = "0.8.9"

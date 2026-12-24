@@ -1,10 +1,10 @@
 # json-server-rs
 
-A fake REST API from a JSON file, in one small, fast binary. It answers the same routes and queries as [json-server](https://github.com/typicode/json-server), apart from [a few differences](#differences-from-json-server), and needs no Node or `npm install`.
+Point it at a JSON file and get a REST API you can build a frontend against. No Node, no `npm install`, just one file to run.
 
-```sh
-json-server-rs db.json
-```
+![Terminal: the server starts from db.json, then curl reads, filters and adds posts](docs/demo.gif)
+
+It answers the same routes and queries as [json-server](https://github.com/typicode/json-server), apart from [a few differences](#differences-from-json-server).
 
 - **One 1.7 MB binary.** No runtime and no dependencies to install.
 - **Fast.** Against Node json-server on a 10,000-item collection, it was 49x to 670x faster on reads, and 4,500x on writes under mixed load ([details](BENCHMARK.md)).
