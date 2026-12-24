@@ -3,6 +3,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{Path, Query, Request, State},
     http::{HeaderMap, Method, StatusCode, Uri, header::CONTENT_TYPE},
+    middleware::{Next, from_fn},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -23,7 +24,7 @@ use std::{
 use tower_http::services::ServeDir;
 
 #[derive(Parser)]
-#[command(about = "A full fake REST API from a JSON file")]
+#[command(about = "A fake REST API from a JSON file")]
 struct Args {
     /// Path to the JSON db file (top-level object: arrays become collections, objects become singletons)
     file: PathBuf,
@@ -41,6 +42,12 @@ struct Args {
     /// JSON file of URL rewrites, like {"/api/*": "/$1", "/blog/:id": "/posts/:id"}
     #[arg(short, long)]
     routes: Option<PathBuf>,
+    /// Reject every change with 403, so the data can only be read
+    #[arg(long)]
+    read_only: bool,
+    /// Wait this many milliseconds before each response, to see how a client handles a slow server
+    #[arg(short, long, default_value_t = 0)]
+    delay: u64,
 }
 
 /// Equality index for one field: value key (see `eq_key`) -> ascending positions of the items holding it.
@@ -1499,8 +1506,8 @@ fn load(data: Map<String, Value>, file: PathBuf, static_dirs: Vec<PathBuf>) -> S
     })
 }
 
-fn app(state: Shared) -> Router {
-    Router::new()
+fn app(state: Shared, read_only: bool, delay: Duration) -> Router {
+    let mut router = Router::new()
         .route("/", get(root))
         .route(
             "/{c}",
@@ -1508,7 +1515,24 @@ fn app(state: Shared) -> Router {
         )
         .route("/{c}/{id}", get(one).put(put).patch(patch).delete(remove))
         .route("/{c}/{id}/{child}", get(nested_list).post(nested_create))
-        .fallback(fallback)
+        .fallback(fallback);
+    if read_only {
+        router = router.layer(from_fn(async |req: Request, next: Next| {
+            if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+                next.run(req).await
+            } else {
+                StatusCode::FORBIDDEN.into_response()
+            }
+        }));
+    }
+    if !delay.is_zero() {
+        router = router.layer(from_fn(move |req: Request, next: Next| async move {
+            tokio::time::sleep(delay).await;
+            next.run(req).await
+        }));
+    }
+    // outermost, so browsers can also read the 403s
+    router
         .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(state)
 }
@@ -1679,10 +1703,20 @@ async fn main() {
     for (from, to) in &rules {
         println!("  route {from} -> {to}");
     }
+    if args.read_only {
+        println!("  read-only: changes are rejected");
+    }
+    if args.delay > 0 {
+        println!("  waiting {} ms before each response", args.delay);
+    }
     let shutdown = async {
         tokio::signal::ctrl_c().await.ok();
     };
-    let router = app(state.clone());
+    let router = app(
+        state.clone(),
+        args.read_only,
+        Duration::from_millis(args.delay),
+    );
     // the rewrite wrapper costs ~30% on trivial requests (measured), so only add it when asked for
     if rules.is_empty() {
         axum::serve(listener, router)
@@ -1716,11 +1750,15 @@ mod tests {
     }
 
     fn test_app(data: Value) -> Router {
-        app(load(
-            data.as_object().unwrap().clone(),
-            "unused.json".into(),
-            Vec::new(),
-        ))
+        app(
+            load(
+                data.as_object().unwrap().clone(),
+                "unused.json".into(),
+                Vec::new(),
+            ),
+            false,
+            Duration::ZERO,
+        )
     }
 
     #[test]
@@ -2208,7 +2246,7 @@ mod tests {
             file.clone(),
             Vec::new(),
         );
-        let app = app(state.clone());
+        let app = app(state.clone(), false, Duration::ZERO);
         assert_eq!(
             call(&app, "GET", "/posts", None).await.2.as_deref(),
             Some("1")
@@ -2263,11 +2301,15 @@ mod tests {
         std::fs::write(dir.join("css/deep/x.css"), "x{}").unwrap();
         std::fs::write(dir.join("posts"), "a file shadowed by the API").unwrap();
         let data = json!({"posts": [{"id": 1}]});
-        let app = app(load(
-            data.as_object().unwrap().clone(),
-            "unused.json".into(),
-            vec![dir.clone()],
-        ));
+        let app = app(
+            load(
+                data.as_object().unwrap().clone(),
+                "unused.json".into(),
+                vec![dir.clone()],
+            ),
+            false,
+            Duration::ZERO,
+        );
 
         assert_eq!(
             raw(&app, "/").await,
@@ -2506,6 +2548,57 @@ mod tests {
                 want,
                 "{uri}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_rejects_changes() {
+        let data = json!({"posts": [{"id": 1}], "profile": {"name": "a"}});
+        let state = load(
+            data.as_object().unwrap().clone(),
+            "unused.json".into(),
+            Vec::new(),
+        );
+        let app = app(state, true, Duration::ZERO);
+        for (method, uri) in [
+            ("POST", "/posts"),
+            ("PUT", "/posts/1"),
+            ("PATCH", "/posts/1"),
+            ("DELETE", "/posts/1"),
+            ("POST", "/posts/1/comments"),
+            ("PUT", "/profile"),
+            ("PATCH", "/profile"),
+        ] {
+            let (status, ..) = call(&app, method, uri, Some(json!({"x": 1}))).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+        }
+        assert_eq!(call(&app, "HEAD", "/posts", None).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", "/db", None).await.1, data);
+
+        // a browser on another origin can read the refusal
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/posts/1")
+            .header("origin", "http://localhost:5173")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.headers()["access-control-allow-origin"], "*");
+    }
+
+    #[tokio::test]
+    async fn delay_holds_back_responses() {
+        let data = json!({"posts": [{"id": 1}]});
+        let state = load(
+            data.as_object().unwrap().clone(),
+            "unused.json".into(),
+            Vec::new(),
+        );
+        let app = app(state, false, Duration::from_millis(80));
+        for uri in ["/posts", "/missing/path/that/is/long"] {
+            let start = std::time::Instant::now();
+            raw(&app, uri).await;
+            assert!(start.elapsed() >= Duration::from_millis(80), "{uri}");
         }
     }
 }

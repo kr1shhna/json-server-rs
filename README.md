@@ -1,6 +1,6 @@
 # json-server-rs
 
-A full fake REST API from a JSON file, in one small, fast binary. It does what [json-server](https://github.com/typicode/json-server) does, with no Node and no `npm install`.
+A fake REST API from a JSON file, in one small, fast binary. It answers the same routes and queries as [json-server](https://github.com/typicode/json-server), apart from [a few differences](#differences-from-json-server), and needs no Node or `npm install`.
 
 ```sh
 json-server-rs db.json
@@ -74,6 +74,8 @@ json-server-rs db.json --host 0.0.0.0    # reachable from other machines; or HOS
 json-server-rs db.json -s ./dist         # also serve static files from ./dist
 json-server-rs db.json --no-watch        # don't reload when the file is edited by hand
 json-server-rs db.json -r routes.json    # rewrite URLs, see Custom routes below
+json-server-rs db.json --read-only       # reject changes with 403
+json-server-rs db.json --delay 500       # wait 500 ms before each response
 ```
 
 Then call it:
@@ -148,8 +150,10 @@ These parts are different or missing:
 - New items get the next number as their id. json-server 1.0 uses random strings.
 - `_dependent` deletes only the items that pointed at the deleted one. json-server 1.0 also deletes items whose foreign key was already `null`.
 - In `_where`, a plain value like `{"tag": "news"}` means equality. json-server 1.0 never matches it.
+- `_where` is added to the other filters in the URL, and invalid JSON returns `400`. In json-server 1.0 a valid `_where` replaces the other filters, and an invalid one is ignored.
 - `_like` case-insensitivity covers ASCII letters only when the pattern uses regex syntax.
-- Middleware (`--middlewares` JavaScript files) can't run, since there is no JavaScript engine.
+- JavaScript data files and middleware (`--middlewares`) can't run, since there is no JavaScript engine.
+- JSON5 data files, and 0.17's `--snapshots`, `--id` and `Link` pagination headers, are not supported.
 
 ## How it is fast
 
