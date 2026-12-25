@@ -36,11 +36,13 @@ scoop bucket add json-server-rs https://github.com/kr1shhna/json-server-rs
 scoop install json-server-rs
 ```
 
-Or download a binary for your platform from the [Releases page](https://github.com/kr1shhna/json-server-rs/releases), or build from source with Rust installed:
+Any platform, with Rust:
 
 ```sh
-cargo install --git https://github.com/kr1shhna/json-server-rs
+cargo install json-server-rs
 ```
+
+Or download a binary for your platform from the [Releases page](https://github.com/kr1shhna/json-server-rs/releases).
 
 Or run it with Docker, serving `db.json` from the current folder:
 
