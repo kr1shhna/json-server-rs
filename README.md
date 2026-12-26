@@ -80,6 +80,8 @@ Create a `db.json` file:
 }
 ```
 
+If you installed with `npm install --save-dev`, run these commands from your project folder with `npx` before `json-server-rs`. For example, `npx json-server-rs db.json --port 4000` starts the server on port 4000.
+
 Start the server:
 
 ```sh
