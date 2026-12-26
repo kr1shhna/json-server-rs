@@ -1,0 +1,13 @@
+{
+  "name": "json-server-rs",
+  "version": "0.0.0",
+  "description": "json-server with --delay and --routes, as one small fast binary. A fake REST API from a JSON file.",
+  "keywords": ["json-server", "mock", "fake", "rest", "api", "mock-server", "delay", "routes"],
+  "license": "MIT",
+  "homepage": "https://github.com/kr1shhna/json-server-rs#readme",
+  "bugs": "https://github.com/kr1shhna/json-server-rs/issues",
+  "repository": { "type": "git", "url": "git+https://github.com/kr1shhna/json-server-rs.git" },
+  "bin": { "json-server-rs": "launcher.js" },
+  "files": ["launcher.js", "bin"],
+  "engines": { "node": ">=18" }
+}

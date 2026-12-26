@@ -1,12 +1,20 @@
 # json-server-rs
 
-Point it at a JSON file and get a REST API you can build a frontend against. No Node, no `npm install`, just one file to run.
+[![CI](https://github.com/kr1shhna/json-server-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/kr1shhna/json-server-rs/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/kr1shhna/json-server-rs)](https://github.com/kr1shhna/json-server-rs/releases) [![crates.io](https://img.shields.io/crates/v/json-server-rs)](https://crates.io/crates/json-server-rs) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+[json-server](https://github.com/typicode/json-server) with `--delay` and `--routes`, in one small binary. Point it at a JSON file and get a REST API you can build a frontend against.
+
+```sh
+npx json-server-rs db.json
+```
 
 ![Terminal: the server starts from db.json, then curl reads, filters and adds posts](docs/demo.gif)
 
-It answers the same routes and queries as [json-server](https://github.com/typicode/json-server), apart from [a few differences](#differences-from-json-server).
+It answers the same routes and queries as json-server, apart from [a few differences](#differences-from-json-server).
 
-- **One 1.7 MB binary.** No runtime and no dependencies to install.
+- **Works with 0.17 and 1.0 queries.** It also keeps `--delay` and `--routes`, which json-server 1.0 removed. See [Moving from json-server](#moving-from-json-server).
+
+- **One 1.7 MB binary.** It runs without Node, and there are no dependencies to install.
 - **Fast.** Against Node json-server on a 10,000-item collection, it was 49x to 670x faster on reads, and 4,500x on writes under mixed load ([details](BENCHMARK.md)).
 - **Small.** It used about 17 MB of memory with 10,000 items. Node json-server used 73 MB with 100.
 
@@ -20,6 +28,12 @@ It answers the same routes and queries as [json-server](https://github.com/typic
 These numbers come from one Windows machine with 12 cores, using `oha` as the load tool. [BENCHMARK.md](BENCHMARK.md) has every test, the method, and the limits.
 
 ## Install
+
+With npm, on Windows, macOS or Linux:
+
+```sh
+npm install --save-dev json-server-rs   # or run it once with npx json-server-rs db.json
+```
 
 macOS or Linux, with Homebrew:
 
@@ -47,8 +61,7 @@ Or download a binary for your platform from the [Releases page](https://github.c
 Or run it with Docker, serving `db.json` from the current folder:
 
 ```sh
-docker build -t json-server-rs .
-docker run --rm -p 3000:3000 -v "$PWD:/data" json-server-rs
+docker run --rm -p 3000:3000 -v "$PWD:/data" ghcr.io/kr1shhna/json-server-rs
 ```
 
 The image runs as a non-root user, so the mounted folder must be writable by others for changes to be saved.
@@ -89,6 +102,21 @@ curl -X POST localhost:3000/posts -H "content-type: application/json" -d '{"titl
 ```
 
 Every array at the top level of the file becomes a collection, and every object becomes a singleton resource. Changes are saved back to the file.
+
+## Moving from json-server
+
+Your `db.json` works as it is. Change the command name and keep the common flags:
+
+| json-server | json-server-rs |
+|---|---|
+| `json-server --watch db.json` | `json-server-rs --watch db.json` (watching is on by default) |
+| `json-server db.json --delay 500` (0.17 only) | `json-server-rs db.json --delay 500` |
+| `json-server db.json --routes routes.json` (0.17 only) | `json-server-rs db.json --routes routes.json` |
+| `json-server db.json --ro` (0.17 only) | `json-server-rs db.json --ro` |
+| `json-server db.js`, `--middlewares` | not supported, since there is no JavaScript engine |
+| `--config`, `--id`, `--foreignKeySuffix`, `--snapshots`, `--no-cors`, `--no-gzip`, `--quiet` (0.17 only) | not supported |
+
+Check [Differences from json-server](#differences-from-json-server) before you switch.
 
 ## Routes
 

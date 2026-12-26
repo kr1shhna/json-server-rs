@@ -50,3 +50,80 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: ${{ env.ASSET }}
+
+  # Needs the NPM_TOKEN repository secret. If it was missing, add it and re-run this job.
+  npm:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # signed provenance on the npm page
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Add the released binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --dir assets
+          for target in x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin; do
+            mkdir -p "npm/bin/$target"
+            tar xzf "assets/json-server-rs-$GITHUB_REF_NAME-$target.tar.gz" -C "npm/bin/$target"
+          done
+          unzip "assets/json-server-rs-$GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip" -d npm/bin/x86_64-pc-windows-msvc
+          cp README.md LICENSE npm/
+      - name: Publish
+        working-directory: npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version
+          node launcher.js --version
+          npm publish --provenance --access public
+
+  docker:
+    needs: build
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and push
+        run: |
+          image="ghcr.io/$GITHUB_REPOSITORY:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"
+          echo "${{ github.token }}" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t "$image" .
+          docker push "$image"
+
+  # One tag that picks the right image for Intel and ARM machines
+  docker-tags:
+    needs: docker
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Tag
+        run: |
+          image="ghcr.io/$GITHUB_REPOSITORY"
+          version="${GITHUB_REF_NAME#v}"
+          echo "${{ github.token }}" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$image:$version" -t "$image:latest" "$image:$version-amd64" "$image:$version-arm64"
+      - name: Check anyone can pull it
+        run: |
+          # a new GHCR package can start private, which breaks the README's docker run line
+          token=$(curl -sf "https://ghcr.io/token?scope=repository:$GITHUB_REPOSITORY:pull" | jq -r .token)
+          if ! curl -sf -o /dev/null -H "Authorization: Bearer $token" \
+               -H "Accept: application/vnd.oci.image.index.v1+json" \
+               "https://ghcr.io/v2/$GITHUB_REPOSITORY/manifests/${GITHUB_REF_NAME#v}"; then
+            echo "::error::The image is private. Make it public: github.com/$GITHUB_REPOSITORY → Packages → json-server-rs → Package settings → Change visibility."
+            exit 1
+          fi

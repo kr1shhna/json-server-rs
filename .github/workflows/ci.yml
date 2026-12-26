@@ -28,6 +28,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test
+      - name: npm package
+        shell: bash
+        run: cargo build && npm/test.sh
 
   docker:
     runs-on: ubuntu-latest
