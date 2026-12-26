@@ -25,7 +25,13 @@ npm init -y >/dev/null
 npm install --silent --no-audit --no-fund "../pkg/$tarball"
 
 echo '{"posts":[{"id":1,"title":"hello"}]}' > db.json
-npx --no-install json-server-rs --version
+# The wrapper must forward the flag and preserve the native CLI's stdout.
+expected=$("$root/target/debug/$exe" --version)
+actual=$(npx --no-install json-server-rs --version)
+if [[ -z "$expected" || "$actual" != "$expected" ]]; then
+  printf 'Expected version output "%s", got "%s"\n' "$expected" "$actual" >&2
+  exit 1
+fi
 if npx --no-install json-server-rs missing.json 2>/dev/null; then echo "a missing file must fail"; exit 1; fi
 
 port=39471
