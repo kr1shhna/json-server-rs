@@ -24,7 +24,7 @@ use std::{
 use tower_http::services::ServeDir;
 
 #[derive(Parser)]
-#[command(about = "A fake REST API from a JSON file")]
+#[command(version, about = "A fake REST API from a JSON file")]
 struct Args {
     /// Path to the JSON db file (top-level object: arrays become collections, objects become singletons)
     file: PathBuf,
@@ -39,11 +39,14 @@ struct Args {
     /// Don't reload the data when the file is edited by hand
     #[arg(long)]
     no_watch: bool,
+    /// Accepted so json-server 0.17 commands work; watching is already on by default
+    #[arg(short, long, conflicts_with = "no_watch")]
+    watch: bool,
     /// JSON file of URL rewrites, like {"/api/*": "/$1", "/blog/:id": "/posts/:id"}
     #[arg(short, long)]
     routes: Option<PathBuf>,
     /// Reject every change with 403, so the data can only be read
-    #[arg(long)]
+    #[arg(long, visible_alias = "ro")]
     read_only: bool,
     /// Wait this many milliseconds before each response, to see how a client handles a slow server
     #[arg(short, long, default_value_t = 0)]
@@ -1747,6 +1750,19 @@ mod tests {
 
     fn query<'a>(items: &'a [Value], q: &HashMap<String, String>) -> (Vec<&'a Value>, usize) {
         Parsed::new(q).run(items, |_| None, None)
+    }
+
+    #[test]
+    fn accepts_json_server_0_17_commands() {
+        let parse = |line: &str| Args::try_parse_from(line.split(' '));
+        let args =
+            parse("json-server --watch db.json --routes routes.json --delay 500 --ro").unwrap();
+        assert_eq!(args.file, PathBuf::from("db.json"));
+        assert_eq!(args.routes, Some(PathBuf::from("routes.json")));
+        assert_eq!(args.delay, 500);
+        assert!(args.read_only && !args.no_watch);
+        assert!(parse("json-server -w db.json -p 4000 -d 10").is_ok());
+        assert!(parse("json-server --watch --no-watch db.json").is_err());
     }
 
     fn test_app(data: Value) -> Router {
