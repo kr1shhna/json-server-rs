@@ -25,7 +25,7 @@ It answers the same routes and queries as json-server, apart from [a few differe
 | `POST /posts` | 107,000 | 290 |
 | Reads while writing at the same time | 81,000 | 235 |
 
-These numbers come from one Windows machine with 12 cores, using `oha` as the load tool. [BENCHMARK.md](BENCHMARK.md) has every test, the method, and the limits.
+These numbers come from one Windows machine with 12 cores, using `oha` as the load tool. See the [historical comparison](BENCHMARK.md#historical-windows-comparison) or [run the reproducible HTTP benchmarks](BENCHMARK.md#http-benchmarks).
 
 ## Install
 

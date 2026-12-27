@@ -1,4 +1,60 @@
-# Benchmark: json-server-rs vs Node json-server 1.0.0-beta.15
+# HTTP benchmarks
+
+From a Git checkout with stable Rust and Node 24, run the following commands.
+Node runs the load generator using built-in modules. No npm install is needed.
+
+```sh
+cargo build --release --locked
+node scripts/bench.mjs --smoke
+node scripts/bench.mjs > benchmark.json
+```
+
+Smoke mode checks all six workloads with two connections, four warm-up requests
+and 20 measured requests each. Use the full run for comparisons. Progress goes
+to stderr. A timeout, unexpected status or incorrect response fails the run.
+
+Each of five rounds runs the cases below in order. Each case starts a fresh
+release server on loopback with watching disabled in a temporary directory.
+Its 10,000 posts have numeric IDs 1–10,000, titles t1–t10000 and tags cycling
+through a, b, c and d. After readiness and 5,000 warm-up requests, 16 workers
+each keep one request outstanding over persistent HTTP/1.1 connections until
+100,000 requests finish in total. The insert case therefore starts measurement
+at 15,000 posts and ends at 115,000. It measures HTTP acknowledgement, excluding
+any final disk flush. The repository's db.json is never used.
+
+Repeated reads can hit the response cache. Unique reads append a distinct
+ignored `&_r=N` across warm-up and measurement, retaining warmed indexes.
+Throughput is completed requests divided by elapsed wall time. Latencies
+run from client dispatch through body receipt, using nearest-rank percentiles.
+Content checks run outside the timer. JSON contains individual trials, the
+median of each metric across trials, environment details and SHA-256 hashes.
+
+Compare revisions on the same idle machine with the same toolchain, client
+and power settings. Rebuild each revision and alternate run order. Review the
+trial spread before attributing differences to code. The single Node client
+shares the host with the server and can limit throughput. These short runs
+measure end-to-end performance and cannot establish peak server capacity.
+
+## Example run
+
+Apple M5, 10 logical CPUs, Darwin 27.2 arm64, Rust 1.101.0, Node 24.24.0,
+server revision `a42f74e` with the benchmark script added locally.
+Values are medians across five runs, with minimum and maximum throughput.
+
+| Request | req/s | Range (req/s) | p50 ms | p99 ms |
+|---|---:|---:|---:|---:|
+| `GET /posts/9000` | 65,847 | 57,696–73,720 | 0.202 | 0.543 |
+| `GET /posts?_limit=10` | 67,419 | 56,447–71,548 | 0.213 | 0.489 |
+| `GET /posts?tag=a&_limit=10` | 67,124 | 58,387–71,982 | 0.215 | 0.507 |
+| `GET /posts?tag=a&_limit=10&_r=N` | 65,400 | 59,132–69,739 | 0.208 | 0.509 |
+| `GET /posts?q=t99&_limit=10&_r=N` | 65,098 | 58,929–68,418 | 0.206 | 0.555 |
+| `POST /posts` | 66,957 | 59,633–67,952 | 0.204 | 0.543 |
+
+# Historical Windows comparison
+
+These older measurements used a different client, fixture and concurrency. The script above does not reproduce the Node server comparison or mixed load.
+
+Benchmark: json-server-rs vs Node json-server 1.0.0-beta.15
 
 Windows 11, 12 cores, release build, Node v24.14.0. Load generated with `oha` on the same machine.
 
