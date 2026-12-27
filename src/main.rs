@@ -17,7 +17,7 @@ use std::{
     path::{Path as FsPath, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
     },
     time::{Duration, SystemTime},
 };
@@ -135,6 +135,7 @@ struct App {
     /// bumped on every change to the data, while the write lock is held
     version: AtomicU64,
     cache: Mutex<Cache>,
+    pending: AtomicBool,
     dirty: tokio::sync::Notify,
     static_dirs: Vec<PathBuf>,
     /// the db file's (modified time, size) as last written or read by us, so the watcher skips our own saves
@@ -148,6 +149,7 @@ impl App {
     fn saved(&self) {
         // shortcut: any write invalidates every cached response; use per-collection versions if write-heavy mixed traffic matters
         self.version.fetch_add(1, SeqCst);
+        self.pending.store(true, SeqCst);
         self.dirty.notify_one();
     }
 }
@@ -884,20 +886,29 @@ fn atomic_save(
     Ok(())
 }
 
-fn flush(s: &App) {
+fn flush(s: &App) -> std::io::Result<()> {
     // the stamp lock is held from serializing to recording the new stamp, so a reload can't slip in between
     let mut stamp = s.stamp.lock().unwrap();
     let (text, file) = {
         let db = s.db.read().unwrap();
+        // A write after this snapshot will mark the next batch pending.
+        if !s.pending.swap(false, SeqCst) {
+            return Ok(());
+        }
         (
             serde_json::to_string_pretty(&db.data).unwrap(),
             db.file.clone(),
         )
     };
-    match atomic_save(&file, |out| std::io::Write::write_all(out, text.as_bytes())) {
-        Ok(()) => *stamp = file_stamp(&file),
-        Err(e) => eprintln!("failed to write {}: {e}", file.display()),
+    if let Err(e) = atomic_save(&file, |out| std::io::Write::write_all(out, text.as_bytes())) {
+        s.pending.store(true, SeqCst);
+        return Err(std::io::Error::new(
+            e.kind(),
+            format!("cannot save {}: {e}", file.display()),
+        ));
     }
+    *stamp = file_stamp(&file);
+    Ok(())
 }
 
 /// Reloads the data if the file changed since we last wrote or read it. Bad JSON keeps the current data.
@@ -918,7 +929,9 @@ fn reload_if_changed(s: &App) {
         });
     match parsed {
         Ok(data) => {
-            *s.db.write().unwrap() = Db::new(data, file.clone());
+            let mut db = s.db.write().unwrap();
+            *db = Db::new(data, file.clone());
+            s.pending.store(false, SeqCst);
             s.version.fetch_add(1, SeqCst); // invalidate cached reads; no save, the file is already current
             println!("reloaded {}", file.display());
         }
@@ -1521,6 +1534,7 @@ fn load(data: Map<String, Value>, file: PathBuf, static_dirs: Vec<PathBuf>) -> S
         db: RwLock::new(Db::new(data, file)),
         version: AtomicU64::new(0),
         cache: Mutex::default(),
+        pending: AtomicBool::new(false),
         dirty: tokio::sync::Notify::new(),
         static_dirs,
         stamp: Mutex::new(stamp),
@@ -1689,10 +1703,15 @@ async fn main() {
     tokio::spawn(async move {
         loop {
             writer.dirty.notified().await;
-            // batching window: a burst of writes becomes one file write; Ctrl+C flushes anything pending
+            // batching window: a burst of writes becomes one file write; shutdown flushes anything pending
             tokio::time::sleep(Duration::from_millis(250)).await;
             let w = writer.clone();
-            let _ = tokio::task::spawn_blocking(move || flush(&w)).await;
+            if let Err(e) = tokio::task::spawn_blocking(move || flush(&w))
+                .await
+                .unwrap()
+            {
+                eprintln!("{e}");
+            }
         }
     });
     if !args.no_watch {
@@ -1707,6 +1726,9 @@ async fn main() {
         });
     }
 
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .unwrap_or_else(|e| fail(format!("cannot listen for SIGTERM: {e}")));
     let listener = tokio::net::TcpListener::bind((args.host.as_str(), args.port))
         .await
         .unwrap_or_else(|e| fail(format!("cannot listen on {}:{}: {e}", args.host, args.port)));
@@ -1730,8 +1752,16 @@ async fn main() {
     if args.delay > 0 {
         println!("  waiting {} ms before each response", args.delay);
     }
-    let shutdown = async {
-        tokio::signal::ctrl_c().await.ok();
+    let shutdown = async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = term.recv() => {},
+            _ = tokio::signal::ctrl_c() => {},
+        }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c()
+            .await
+            .expect("cannot listen for Ctrl+C");
     };
     let router = app(
         state.clone(),
@@ -1752,7 +1782,7 @@ async fn main() {
             .await
             .unwrap();
     }
-    flush(&state); // don't lose writes still pending in the debounce window
+    flush(&state).unwrap_or_else(|e| fail(e.to_string()));
 }
 
 #[cfg(test)]
@@ -2301,6 +2331,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_retries_a_failed_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db.json");
+        let state = load(
+            serde_json::from_str(r#"{"posts":[]}"#).unwrap(),
+            file.clone(),
+            Vec::new(),
+        );
+        let app = app(state.clone(), false, Duration::ZERO);
+        call(&app, "POST", "/posts", Some(json!({}))).await;
+        assert!(flush(&state).is_err());
+        std::fs::write(&file, "{}").unwrap();
+        flush(&state).unwrap();
+        let data: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(data["posts"][0]["id"], 1);
+    }
+
+    #[tokio::test]
     async fn watch_reloads_external_edits_only() {
         let dir = temp_dir("watch");
         let file = dir.join("db.json");
@@ -2310,6 +2358,11 @@ mod tests {
             file.clone(),
             Vec::new(),
         );
+        flush(&state).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            r#"{"posts": [{"id": 1}]}"#
+        );
         let app = app(state.clone(), false, Duration::ZERO);
         assert_eq!(
             call(&app, "GET", "/posts", None).await.2.as_deref(),
@@ -2318,7 +2371,7 @@ mod tests {
 
         // our own save must not count as an external change
         call(&app, "POST", "/posts", Some(json!({}))).await;
-        flush(&state);
+        flush(&state).unwrap();
         let saved = std::fs::read_to_string(&file).unwrap();
         reload_if_changed(&state);
         assert_eq!(

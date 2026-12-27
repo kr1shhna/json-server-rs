@@ -47,6 +47,7 @@ jobs:
           for i in $(seq 1 30); do curl -sf localhost:3000/posts/1 && break; sleep 1; done
           curl -sf localhost:3000/posts/1 | grep -q hello
           curl -sf -X POST localhost:3000/posts -H 'content-type: application/json' -d '{"title":"new"}'
-          sleep 1
+          docker stop -t 5 api
+          test "$(docker inspect -f '{{.State.ExitCode}}' api)" = 0
           grep -q '"new"' data/db.json # the write reached the mounted file
           docker logs api

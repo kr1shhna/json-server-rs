@@ -167,7 +167,7 @@ Relations use English plurals: `posts` ↔ `postId`, `categories` ↔ `categoryI
 ## Behaviour
 
 - **Ids.** A `POST` without an `id` gets the next number after the highest id ever seen in that collection. String ids also work. `PUT` and `PATCH` never change an item's id.
-- **Saving.** Writes are saved to the file at most every 250 ms, so a burst of writes becomes one file write. Each save replaces the database atomically and requires a writable parent directory. Mount the whole directory in Docker. `Ctrl+C` saves anything pending before the server exits. If the process crashes, the last 250 ms of writes can be lost.
+- **Saving.** Writes are saved to the file at most every 250 ms, so a burst of writes becomes one file write. Each save replaces the database atomically and requires a writable parent directory. Mount the whole directory in Docker. `Ctrl+C` or Unix `SIGTERM` (including `docker stop`) saves anything pending before the server exits. If the process crashes, the last 250 ms of writes can be lost.
 - **Key order.** Responses and the saved file keep the key order of your JSON.
 - **CORS.** Every origin is allowed, so browser apps can call the server.
 - **Local by default.** The server listens on `127.0.0.1` unless you pass `--host`. It has no authentication, so only expose it on networks you trust.
