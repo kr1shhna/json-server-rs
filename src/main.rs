@@ -866,6 +866,24 @@ fn file_stamp(file: &FsPath) -> Option<(SystemTime, u64)> {
     Some((m.modified().ok()?, m.len()))
 }
 
+fn atomic_save(
+    file: &FsPath,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    // Replace the target of a symlink, leaving the link itself intact.
+    let target = file.canonicalize()?;
+    let permissions = target.metadata()?.permissions();
+    if permissions.readonly() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
+    write(temp.as_file_mut())?;
+    temp.as_file().set_permissions(permissions)?;
+    temp.as_file().sync_all()?;
+    temp.persist(target)?;
+    Ok(())
+}
+
 fn flush(s: &App) {
     // the stamp lock is held from serializing to recording the new stamp, so a reload can't slip in between
     let mut stamp = s.stamp.lock().unwrap();
@@ -876,7 +894,7 @@ fn flush(s: &App) {
             db.file.clone(),
         )
     };
-    match std::fs::write(&file, text) {
+    match atomic_save(&file, |out| std::io::Write::write_all(out, text.as_bytes())) {
         Ok(()) => *stamp = file_stamp(&file),
         Err(e) => eprintln!("failed to write {}: {e}", file.display()),
     }
@@ -2250,6 +2268,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn failed_save_keeps_original_and_removes_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db.json");
+        std::fs::write(&file, "{}").unwrap();
+        let result = atomic_save(&file, |out| {
+            std::io::Write::write_all(out, b"{")?;
+            Err(std::io::Error::other("interrupted"))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "{}");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_preserves_symlink_and_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db.json");
+        let link = dir.path().join("link.json");
+        std::fs::write(&file, "{}").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&file, &link).unwrap();
+        atomic_save(&link, |out| std::io::Write::write_all(out, b"[]")).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o640);
     }
 
     #[tokio::test]
