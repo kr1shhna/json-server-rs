@@ -16,6 +16,7 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 memchr = "2.8.4"
 regex-lite = "0.1.9"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tempfile = { version = "3.27.0", default-features = false }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "fs"] }
