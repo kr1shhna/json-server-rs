@@ -1,0 +1,49 @@
+name: HTTP benchmarks
+
+on:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Check responses
+        run: node scripts/bench.mjs --smoke > "$RUNNER_TEMP/smoke.json"
+      - name: Measure the PR base on the same runner
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          harness="$PWD/scripts/bench.mjs"
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          cd "$RUNNER_TEMP/base"
+          cargo build --release --locked
+          node "$harness" > "$RUNNER_TEMP/base.json"
+      - name: Measure the checked-out revision
+        run: node scripts/bench.mjs > "$RUNNER_TEMP/current.json"
+      - name: Summarize medians
+        run: node scripts/bench-summary.mjs "$RUNNER_TEMP" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: http-benchmarks
+          path: |
+            ${{ runner.temp }}/current.json
+            ${{ runner.temp }}/base.json
+            ${{ runner.temp }}/smoke.json

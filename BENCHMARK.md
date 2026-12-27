@@ -35,6 +35,15 @@ trial spread before attributing differences to code. The single Node client
 shares the host with the server and can limit throughput. These short runs
 measure end-to-end performance and cannot establish peak server capacity.
 
+## GitHub Actions
+
+[HTTP benchmarks](https://github.com/kr1shhna/json-server-rs/actions/workflows/benchmarks.yml) runs a smoke check
+and the full suite on pull requests, every Monday at 04:17 UTC and on manual
+dispatch. Pull requests run the same script against the base commit and the
+proposed merge on one runner. The job summary compares median throughput.
+Download the `http-benchmarks` artifact for raw samples and latency data.
+Shared runner load varies, so timing differences alone never fail CI.
+
 ## Example run
 
 Apple M5, 10 logical CPUs, Darwin 27.2 arm64, Rust 1.101.0, Node 24.24.0,
